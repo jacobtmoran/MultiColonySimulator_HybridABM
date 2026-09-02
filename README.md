@@ -4,7 +4,7 @@ Hybrid agent-based multi-colony growth simulator (Julia) with tau-leaping stocha
 
 ## Update (v1.1.0)
 
-This revision replaces the growth/division rule with a friction-screened ("`L_push`") mechanical pushing rule (a division that would push a chain of `m` occupied cells to reach empty space is accepted with probability `exp(-m/L_push)`, rather than unconditionally succeeding), matching the model described in the published paper. `L_push -> Inf` recovers the original unconditional-pushing behavior, so existing code that doesn't pass `L_push` is unaffected. It also adds `ColonySimulation1D`, the one-dimensional reduction used for the Damköhler-number analysis (Fig. 4 and SI).
+This revision replaces the growth/division rule with a friction-screened ("`L_push`") mechanical pushing rule (a division that would push a chain of `m` occupied cells to reach empty space is accepted with probability `exp(-m/L_push)`, rather than unconditionally succeeding), matching the model described in the main text. `L_push -> Inf` recovers the original unconditional-pushing behavior, so existing code that doesn't pass `L_push` is unaffected. It also adds `ColonySimulation1D`, the one-dimensional reduction used for the Damköhler-number analysis (Fig. 4 and SI).
 
 ## Quick start
 
