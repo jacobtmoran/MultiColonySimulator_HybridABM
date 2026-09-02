@@ -17,10 +17,7 @@ using ColonySimulation1D    # 1D reduction (optional)
 ```
 
 Alternatively, copy the `.jl` files into your working directory and use the
-same `push!` command with `"."` as the path. A `Project.toml` is included
-listing the package's dependencies (`Distributions`, `LinearAlgebra`,
-`Printf`, `Random`, `SparseArrays`) — run `Pkg.activate("."); Pkg.instantiate()`
-in this directory to resolve them.
+same `push!` command with `"."` as the path.
 
 ## Minimal usage examples
 
@@ -166,7 +163,6 @@ Returned objects (typical): `lattice_traj`, `nutrient_traj`, `inhibitor_traj`,
 - `ColonySimulation_helpers.jl` — 2D helper functions
 - `ColonySimulation1D.jl` — 1D reduction module
 - `ColonySimulation1D_helpers.jl` — 1D helper functions
-- `Project.toml` — package dependencies
 - `hpc_sweep_scripts/main_sweep/` — example 2D HPC sweep template + job/SLURM generators
 - `hpc_sweep_scripts/gamma_sweep/` — example inhibitor-degradation-rate HPC sweep template + job/SLURM generators
 - `hpc_sweep_scripts/generate_plots.jl` — quick-look plotting utility for either sweep's results
