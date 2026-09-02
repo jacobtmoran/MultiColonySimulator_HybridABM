@@ -145,11 +145,53 @@ function calculate_direction_weights(lattice, x_cell, y_cell, all_valid_directio
                    for dir in all_valid_directions]
     
     raw_weights = 1.0 ./ (1.0 .+ cell_counts)
-    
+
     # Normalize to probabilities
     weights = raw_weights ./ sum(raw_weights)
-    
+
     return weights
+end
+
+"""
+    compute_push_activity_2d(lattice, x, y, nx, ny, L_push) -> (P_push, dirs, accw)
+
+Symmetric soft-pushing screening for cell (x, y) (2D analogue of the 1D version). For each of the
+8 lattice directions whose adjacent site is in-bounds, walk outward counting the contiguous chain of
+`m` occupied cells a division would have to shove, and record whether the chain ends at an empty
+site within the lattice (`reachable`) or runs into the boundary.
+
+Returns:
+  - `P_push = sum_dir w_dir * (reachable ? exp(-m/L_push) : 0)`, `w_dir ∝ 1/(1+m)` normalized over the
+    available directions (same accessibility weighting as the rigid model).
+  - `dirs` :: Vector of `(dx, dy, m)` tuples (one per available direction).
+  - `accw` :: per-direction screened weights (sum to `P_push`); used to choose the push direction.
+
+`L_push = Inf` gives `exp(-m/Inf) = 1` for every reachable direction (rigid limit).
+"""
+function compute_push_activity_2d(lattice, x::Int, y::Int, nx::Int, ny::Int, L_push::Float64)
+    dirs = Tuple{Int,Int,Int}[]
+    reach = Bool[]
+    for (dx, dy) in DIRECTIONS
+        ax = x + dx; ay = y + dy
+        (ax < 1 || ax > nx || ay < 1 || ay > ny) && continue   # adjacent site off-lattice: skip
+        m = 0; step = 1; reachable = false
+        while true
+            px = x + dx * step; py = y + dy * step
+            if px < 1 || px > nx || py < 1 || py > ny
+                reachable = false; break                       # ran into the boundary: blocked
+            elseif lattice[px, py] > 0
+                m += 1; step += 1                              # occupied: extend the chain
+            else
+                reachable = true; break                        # empty site reached: pushable
+            end
+        end
+        push!(dirs, (dx, dy, m)); push!(reach, reachable)
+    end
+    isempty(dirs) && return 0.0, dirs, Float64[]
+    wraw = [1.0 / (1 + d[3]) for d in dirs]
+    w = wraw ./ sum(wraw)
+    accw = [w[k] * (reach[k] ? exp(-dirs[k][3] / L_push) : 0.0) for k in eachindex(dirs)]
+    return sum(accw), dirs, accw
 end
 
 """
@@ -300,62 +342,73 @@ end
 function get_cached_laplacian_matrix(nx, ny, dx, dy)
     # Same as original - create cache key for Laplacian
     laplacian_key = (nx, ny, dx, dy)
-    
-    # Check cache
-    if haskey(LAPLACIAN_CACHE, laplacian_key)
-        return LAPLACIAN_CACHE[laplacian_key]
-    end
-    
-    # Build Laplacian matrix
-    n_interior = (nx-2) * (ny-2)
-    
-    if n_interior <= 0
-        A = sparse(I, 1, 1)
+
+    # MATRIX_CACHE/LAPLACIAN_CACHE/CACHE_LOCK are module-level globals declared in the including
+    # module (ColonySimulation.jl). Dict is not thread-safe for concurrent mutation: two threads racing to populate the SAME
+    # (miss-then-insert) cache entry can corrupt its internal hash table, which surfaces as
+    # UndefRefError/segfaults deep inside SparseArrays/CHOLMOD when a torn matrix is later used.
+    # The whole check-compute-insert sequence is serialized under one lock to prevent that race.
+    lock(CACHE_LOCK) do
+        # Check cache (re-check inside the lock -- another thread may have populated it while we waited)
+        if haskey(LAPLACIAN_CACHE, laplacian_key)
+            return LAPLACIAN_CACHE[laplacian_key]
+        end
+
+        # Build Laplacian matrix
+        n_interior = (nx-2) * (ny-2)
+
+        if n_interior <= 0
+            A = sparse(I, 1, 1)
+            LAPLACIAN_CACHE[laplacian_key] = A
+            return A
+        end
+
+        # X-direction operator with Neumann BCs (MATLAB-style)
+        Ex = sparse(2:nx-2, 1:nx-3, 1, nx-2, nx-2)
+        Ax = Ex + Ex' - 2*I(nx-2)
+        Ax[1,1] = -1      # Neumann BC modification
+        Ax[end,end] = -1  # Neumann BC modification
+
+        # Y-direction operator with Neumann BCs (MATLAB-style)
+        Ey = sparse(2:ny-2, 1:ny-3, 1, ny-2, ny-2)
+        Ay = Ey + Ey' - 2*I(ny-2)
+        Ay[1,1] = -1      # Neumann BC modification
+        Ay[end,end] = -1  # Neumann BC modification
+
+        # 2D Laplacian using Kronecker products
+        A = kron(Ay/dy^2, I(nx-2)) + kron(I(ny-2), Ax/dx^2)
+
+        # Cache for reuse
         LAPLACIAN_CACHE[laplacian_key] = A
+
         return A
     end
-    
-    # X-direction operator with Neumann BCs (MATLAB-style)
-    Ex = sparse(2:nx-2, 1:nx-3, 1, nx-2, nx-2)
-    Ax = Ex + Ex' - 2*I(nx-2)
-    Ax[1,1] = -1      # Neumann BC modification
-    Ax[end,end] = -1  # Neumann BC modification
-    
-    # Y-direction operator with Neumann BCs (MATLAB-style)
-    Ey = sparse(2:ny-2, 1:ny-3, 1, ny-2, ny-2)
-    Ay = Ey + Ey' - 2*I(ny-2)
-    Ay[1,1] = -1      # Neumann BC modification
-    Ay[end,end] = -1  # Neumann BC modification
-    
-    # 2D Laplacian using Kronecker products
-    A = kron(Ay/dy^2, I(nx-2)) + kron(I(ny-2), Ax/dx^2)
-    
-    # Cache for reuse
-    LAPLACIAN_CACHE[laplacian_key] = A
-    
-    return A
 end
 
 function setup_diffusion_matrix(nx, ny, dx, dy, D, dt)
     # Same as original - create cache key for full diffusion matrix
     cache_key = (nx, ny, dx, dy, D, dt)
-    
-    # Check cache
-    if haskey(MATRIX_CACHE, cache_key)
-        return MATRIX_CACHE[cache_key]
+
+    # See get_cached_laplacian_matrix above: serialized under CACHE_LOCK to prevent concurrent
+    # Threads.@threads calls from racing on MATRIX_CACHE's internal hash table.
+    lock(CACHE_LOCK) do
+        # Check cache (re-check inside the lock)
+        if haskey(MATRIX_CACHE, cache_key)
+            return MATRIX_CACHE[cache_key]
+        end
+
+        # Get cached Laplacian matrix (independent of D and dt)
+        A = get_cached_laplacian_matrix(nx, ny, dx, dy)
+
+        # Build implicit diffusion matrix: I - D*dt*A
+        n_interior = (nx-2) * (ny-2)
+        D_matrix = I(n_interior) - D * dt * A
+
+        # Cache for reuse
+        MATRIX_CACHE[cache_key] = D_matrix
+
+        return D_matrix
     end
-    
-    # Get cached Laplacian matrix (independent of D and dt)
-    A = get_cached_laplacian_matrix(nx, ny, dx, dy)
-    
-    # Build implicit diffusion matrix: I - D*dt*A
-    n_interior = (nx-2) * (ny-2)
-    D_matrix = I(n_interior) - D * dt * A
-    
-    # Cache for reuse
-    MATRIX_CACHE[cache_key] = D_matrix
-    
-    return D_matrix
 end
 
 """
@@ -388,7 +441,21 @@ function solve_nutrient_step(nutrient, lattice, inhibitor, diffusion_matrix, bc,
             # Non-mass-conserved consumption: only nutrient Monod factor
             consumption_rate = params.k_u * nutrient_factor  # No inhibitor factor
         end
-        
+
+        # Mechanical screening of consumption by the SAME P_push as growth (mass conservation):
+        # a jammed cell that cannot push neither grows nor consumes. Applied only when the params
+        # carry a finite L_push (the Lpush module); the base module has no L_push field, so
+        # hasproperty(...) is false there and consumption is unchanged. L_push=Inf -> factor 1.
+        if hasproperty(params, :L_push) && isfinite(params.L_push)
+            push_factor = ones(Float64, nx - 2, ny - 2)
+            @inbounds for jj in 1:ny-2, ii in 1:nx-2
+                if abs(lattice[ii+1, jj+1]) > 0
+                    push_factor[ii, jj] = compute_push_activity_2d(lattice, ii+1, jj+1, nx, ny, params.L_push)[1]
+                end
+            end
+            consumption_rate = consumption_rate .* push_factor
+        end
+
         sink_term = dt * consumption_rate .* cell_mask
         U_vec = U_vec - sink_term[:]
     end

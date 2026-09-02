@@ -1,11 +1,19 @@
 """
 ColonySimulation.jl
 
-Unified Julia implementation for colony simulation with tau-leaping, reaction-diffusion dynamics,
-lineage tracking, and gap-based stopping criteria.
+Hybrid agent-based multi-colony growth simulator (2D): a tau-leaping stochastic
+birth process on a lattice, coupled to reaction-diffusion dynamics of nutrient
+and inhibitor fields, as described in Moran et al. (2026), "Minding the gap:
+collective determinants of multiscale structure across interacting bacterial
+colonies."
+
+Cell division uses a friction-screened ("L_push") mechanical pushing rule: a
+division that would push a contiguous chain of m occupied cells to reach the
+nearest empty site is ACCEPTED with probability exp(-m / L_push); otherwise the
+cell is jammed and does not divide. L_push -> Inf recovers unconditional,
+infinite-range pushing.
 
 Author: Jacob Moran
-Date: December 2025
 """
 module ColonySimulation
 
@@ -74,6 +82,9 @@ mutable struct SimParams
     intercolony_colony1_pos::Union{Tuple{Int,Int}, Nothing}
     intercolony_colony2_pos::Union{Tuple{Int,Int}, Nothing}
     intercolony_separation_distance::Union{Float64, Nothing}
+
+    # Mechanical friction screening for pushing (L_push -> Inf = original rigid pushing)
+    L_push::Float64
 end
 
 # Constructor with defaults
@@ -91,19 +102,25 @@ function SimParams(D_nutrient, k_u, u_M, g, D_inhibitor, I_M, t2record;
                   max_population=nothing,
                   # Legacy parameters
                   surrogate_growth_threshold=nothing, surrogate_separation_distance=nothing, surrogate_center_pos=nothing,
-                  intercolony_growth_threshold=nothing, intercolony_colony1_pos=nothing, intercolony_colony2_pos=nothing, intercolony_separation_distance=nothing)
+                  intercolony_growth_threshold=nothing, intercolony_colony1_pos=nothing, intercolony_colony2_pos=nothing, intercolony_separation_distance=nothing,
+                  # Mechanical friction screening (Inf = original rigid pushing)
+                  L_push=Inf)
     tau = 1.0 / max(k_u, D_nutrient, k_I0, k_Ig, D_inhibitor, gamma)
-    return SimParams(D_nutrient, k_u, u_M, g, D_inhibitor, k_Ig, k_I0, I_M, gamma, mass_conserved, t2record, seed, savedir, rerun_bool, 
+    return SimParams(D_nutrient, k_u, u_M, g, D_inhibitor, k_Ig, k_I0, I_M, gamma, mass_conserved, t2record, seed, savedir, rerun_bool,
                     nutrient_threshold, boundary_type, boundary_value, nx, ny, dx, dy, tau,
                     gap_stability_steps, gap_tolerance, initial_colony_positions,
                     max_population,
                     surrogate_growth_threshold, surrogate_separation_distance, surrogate_center_pos,
-                    intercolony_growth_threshold, intercolony_colony1_pos, intercolony_colony2_pos, intercolony_separation_distance)
+                    intercolony_growth_threshold, intercolony_colony1_pos, intercolony_colony2_pos, intercolony_separation_distance,
+                    L_push)
 end
 
-# Global caches for matrices
+# Global caches for matrices. Dict is not thread-safe under concurrent Threads.@threads mutation --
+# CACHE_LOCK (ReentrantLock: setup_diffusion_matrix nests a call into get_cached_laplacian_matrix,
+# which re-enters the same lock) serializes all cache reads/writes in ColonySimulation_helpers.jl.
 const MATRIX_CACHE = Dict{Tuple,SparseMatrixCSC{Float64,Int}}()
 const LAPLACIAN_CACHE = Dict{Tuple,SparseMatrixCSC{Float64,Int}}()
+const CACHE_LOCK = ReentrantLock()
 
 """
     compute_hull_gap_distance_vectorized(hull1_points, hull2_points)
@@ -242,11 +259,24 @@ Calculate growth rate at each position including inhibitor effects.
 function calculate_growth_rate_field(lattice, nutrient, inhibitor, params)
     cell_mask = abs.(lattice) .> 0
     growth_rate_field = zeros(Float64, size(lattice))
-    
+
     nutrient_factor = nutrient[cell_mask] ./ (nutrient[cell_mask] .+ params.u_M)
     inhibitor_factor = params.I_M ./ (params.I_M .+ inhibitor[cell_mask])
     growth_rate_field[cell_mask] = params.g * nutrient_factor .* inhibitor_factor
-    
+
+    # Mechanical screening of the realized growth rate by P_push (symmetric soft pushing).
+    # With L_push = Inf this multiplier is 1 in the bulk, recovering the rigid model; for finite
+    # L_push it is shared with the consumption term (solve_nutrient_step) -> mass conservation.
+    if isfinite(params.L_push)
+        nx, ny = size(lattice)
+        @inbounds for idx in CartesianIndices(lattice)
+            if growth_rate_field[idx] != 0.0
+                x, y = Tuple(idx)
+                growth_rate_field[idx] *= compute_push_activity_2d(lattice, x, y, nx, ny, params.L_push)[1]
+            end
+        end
+    end
+
     return growth_rate_field
 end
 
@@ -425,7 +455,7 @@ function evolve_colony_nutrient_inhibitor(lattice0::Matrix{Float64}, nutrient0::
         
         # Step 3: Apply birth events (with lineage propagation)
         if !isempty(birth_events)
-            lattice_t = apply_birth_events(lattice_t, birth_events, birth_event_weights, nx, ny)
+            lattice_t = apply_birth_events(lattice_t, birth_events, birth_event_weights, nx, ny, params.L_push)
             total_growth_events += length(birth_events)
         end
         
@@ -588,7 +618,7 @@ Apply birth events with lineage encoded directly in lattice values.
 Birth events are expanded to individual divisions and then executed in a
 random weighted order.
 """
-function apply_birth_events(lattice::Matrix{Float64}, birth_events::Vector{Tuple{CartesianIndex{2}, Int}}, birth_weights::Vector{Float64}, nx::Int, ny::Int)
+function apply_birth_events(lattice::Matrix{Float64}, birth_events::Vector{Tuple{CartesianIndex{2}, Int}}, birth_weights::Vector{Float64}, nx::Int, ny::Int, L_push::Float64=Inf)
     if length(birth_events) != length(birth_weights)
         error("Birth events and birth weights must have the same length")
     end
@@ -615,7 +645,7 @@ function apply_birth_events(lattice::Matrix{Float64}, birth_events::Vector{Tuple
         i, j = Tuple(cell_idx)
         if new_lattice[i, j] > 0  # Cell exists
             parent_colony_id = Int(new_lattice[i, j])  # Extract colony ID from lattice value
-            new_lattice = perform_cell_event(new_lattice, i, j, parent_colony_id, nx, ny)
+            new_lattice = perform_cell_event(new_lattice, i, j, parent_colony_id, nx, ny, L_push)
         end
     end
     
@@ -627,10 +657,18 @@ end
 
 Perform cell division with lineage encoded in lattice values.
 """
-function perform_cell_event(lattice::Matrix{Float64}, x::Int, y::Int, parent_colony_id::Int, nx::Int, ny::Int)
+function perform_cell_event(lattice::Matrix{Float64}, x::Int, y::Int, parent_colony_id::Int, nx::Int, ny::Int, L_push::Float64=Inf)
+    # Finite L_push: symmetric soft pushing -- the realized growth rate already carries the P_push
+    # factor, so a sampled birth that reaches here always pushes; the direction is drawn in
+    # proportion to the screened weights accw (blocked directions get 0), and the chain is shoved.
+    if isfinite(L_push)
+        return perform_screened_division(lattice, x, y, parent_colony_id, nx, ny, L_push)
+    end
+
+    # Rigid limit (L_push = Inf): original post-hoc behavior.
     # Find available directions
     available_directions = find_available_directions(lattice, x, y, nx, ny)
-    
+
     if isempty(available_directions)
         return lattice  # No space to divide
     end
@@ -653,8 +691,48 @@ function perform_cell_event(lattice::Matrix{Float64}, x::Int, y::Int, parent_col
         return new_lattice
     else
         # Need to push cells
-        return perform_division_with_pushing(lattice, x, y, direction, parent_colony_id, nx, ny)
+        return perform_division_with_pushing(lattice, x, y, direction, parent_colony_id, nx, ny, L_push)
     end
+end
+
+"""
+    perform_screened_division(lattice, x, y, parent_colony_id, nx, ny, L_push)
+
+Soft-pushing division (finite L_push). Choose a direction in proportion to the screened weights
+`accw` (∝ w_dir · exp(-m_dir/L_push), blocked directions get 0), then shove the `m_dir`-cell chain
+outward by one. Reachability/chain lengths are recomputed from the CURRENT lattice; a fully blocked
+cell has P_push = 0 and is never sampled (its growth rate was 0), so this always succeeds.
+"""
+function perform_screened_division(lattice::Matrix{Float64}, x::Int, y::Int, parent_colony_id::Int,
+                                   nx::Int, ny::Int, L_push::Float64)
+    _, dirs, accw = compute_push_activity_2d(lattice, x, y, nx, ny, L_push)
+    s = sum(accw)
+    s <= 0.0 && return lattice
+
+    r = rand() * s
+    cum = 0.0
+    chosen = length(accw)
+    for k in eachindex(accw)
+        cum += accw[k]
+        if r <= cum
+            chosen = k
+            break
+        end
+    end
+
+    dx, dy, m = dirs[chosen]
+    new_lattice = copy(lattice)
+    if m == 0
+        new_lattice[x + dx, y + dy] = Float64(parent_colony_id)
+    else
+        # shove the contiguous chain of m occupied cells outward by one, into the empty site
+        for i in m:-1:1
+            new_lattice[x + (i+1)*dx, y + (i+1)*dy] = lattice[x + i*dx, y + i*dy]
+        end
+        new_lattice[x + dx, y + dy] = Float64(parent_colony_id)
+    end
+    # parent stays at (x, y)
+    return new_lattice
 end
 
 """
@@ -662,25 +740,33 @@ end
 
 Perform division with cell pushing, encoding lineage in lattice values.
 """
-function perform_division_with_pushing(lattice::Matrix{Float64}, x::Int, y::Int, direction::Int, 
-                                                parent_colony_id::Int, nx::Int, ny::Int)
+function perform_division_with_pushing(lattice::Matrix{Float64}, x::Int, y::Int, direction::Int,
+                                                parent_colony_id::Int, nx::Int, ny::Int, L_push::Float64=Inf)
     new_lattice = copy(lattice)
-    
+
     # Create ray in chosen direction
     dx, dy = DIRECTIONS[direction]
     x_ray, y_ray = create_ray(x, y, dx, dy, nx, ny, max(nx, ny))
-    
+
     if !isempty(x_ray)
         # Find the first empty space in the ray
         empty_pos = findfirst(i -> new_lattice[x_ray[i], y_ray[i]] == 0, 1:length(x_ray))
-        
+
         if isnothing(empty_pos)
             # No empty space found - cannot divide (ray is full)
             return lattice
         elseif empty_pos == 1
-            # First position is empty - just place parent there
+            # First position is empty - just place parent there (no chain to push)
             new_lattice[x_ray[1], y_ray[1]] = Float64(parent_colony_id)
         else
+            # Pushing a contiguous chain of m = empty_pos-1 occupied cells.
+            # Friction screening: accept the push with probability exp(-m / L_push);
+            # otherwise the cell is jammed and does not divide this event.
+            # L_push = Inf -> exp(0) = 1 -> always accept (original rigid pushing).
+            m = empty_pos - 1
+            if rand() > exp(-m / L_push)
+                return lattice  # jammed by friction: no division
+            end
             # Push only the block of filled cells (up to empty_pos-1) one step forward
             # This preserves the block while freeing up position 1
             for i in (empty_pos-1):-1:1
@@ -690,10 +776,10 @@ function perform_division_with_pushing(lattice::Matrix{Float64}, x::Int, y::Int,
             new_lattice[x_ray[1], y_ray[1]] = Float64(parent_colony_id)
         end
     end
-    
+
     # Place daughter cell at original parent position
     new_lattice[x, y] = Float64(parent_colony_id)
-    
+
     return new_lattice
 end
 
