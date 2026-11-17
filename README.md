@@ -6,6 +6,18 @@ Hybrid agent-based multi-colony growth simulator (Julia) with tau-leaping stocha
 
 This revision replaces the growth/division rule with a friction-screened ("`L_push`") mechanical pushing rule (a division that would push a chain of `m` occupied cells to reach empty space is accepted with probability `exp(-m/L_push)`, rather than unconditionally succeeding), matching the model described in the main text. `L_push -> Inf` recovers the original unconditional-pushing behavior, so existing code that doesn't pass `L_push` is unaffected. It also adds `ColonySimulation1D`, the one-dimensional reduction used for the Damköhler-number analysis (Fig. 4 and SI).
 
+## System requirements and installation
+
+**Operating system:** None of the code is platform-specific; it has been run on Windows, and should work identically on macOS and Linux since it relies only on Julia and its standard/registered packages.
+
+**Programming language:** Julia (tested on v1.12.6; no language features are used that would be expected to break on other reasonably recent 1.x releases).
+
+**Dependencies:** `Distributions`, `LinearAlgebra`, `Random`, `Serialization`, `SparseArrays`, `Statistics` (all part of the Julia standard library or installable via `Pkg.add`); optionally `CSV`, `DataFrames`, `MAT`, `Plots` for data I/O and visualization (see Dependencies, below).
+
+**Non-standard hardware:** None required. The model runs on a single CPU core; no GPU or specialized hardware is needed. The large parameter sweeps reported in the paper were run on an HPC cluster (see `hpc_sweep_scripts/`) purely for throughput across many independent conditions, not because any individual simulation requires cluster-scale resources.
+
+**Typical install time:** There is no package to build -- the module is distributed as plain `.jl` source files (see Quick start, below), so "installation" is just downloading them, which takes seconds. If Julia itself is not already installed, installing it separately takes a few minutes (see https://julialang.org/downloads/).
+
 ## Quick start
 
 Download `ColonySimulation.jl` and `ColonySimulation_helpers.jl` (2D model), and/or `ColonySimulation1D.jl` and `ColonySimulation1D_helpers.jl` (1D reduction), then in a Julia REPL:
